@@ -3,7 +3,7 @@
 # How to use (two ways):
 #  A) Upload the ZIP (e.g. FoxPipo_v0.17.1_Final.zip) into the folder  incoming/  on GitHub
 #     (Add file -> Upload files, commit to main). The workflow starts by itself.
-#  B) Actions tab -> "Import ZIP release" -> Run workflow -> type the ZIP path.
+#  B) Actions tab -> "Import ZIP release" -> Run workflow -> run it (the newest ZIP in incoming/ is used).
 #
 # What it does: unzips, checks the project (tools/check.py), replaces the project files on a NEW branch
 # (import/<version>-<run>), removes the ZIP from incoming/, and opens a Pull Request.
@@ -14,16 +14,7 @@
 # (If it is off, the branch is still pushed and you can open the PR by hand.)
 name: Import ZIP release
 
-on:
-  workflow_dispatch:
-    inputs:
-      zip_path:
-        description: "ZIP path inside the repo"
-        required: true
-        default: "incoming/FoxPipo_v0.17.1_Final.zip"
-  push:
-    branches: [main]
-    paths: ["incoming/*.zip"]
+on: { workflow_dispatch: {}, push: { branches: [main], paths: ["incoming/*.zip"] } }
 
 permissions:
   contents: write
@@ -43,8 +34,7 @@ jobs:
         id: z
         run: |
           set -euo pipefail
-          if [ -n "${{ github.event.inputs.zip_path }}" ]; then Z="${{ github.event.inputs.zip_path }}"
-          else Z="$(ls -t incoming/*.zip | head -n1)"; fi
+          Z="$(ls -t incoming/*.zip | head -n1)"
           [ -f "$Z" ] || { echo "::error::ZIP not found: $Z"; exit 1; }
           echo "zip=$Z" >> "$GITHUB_OUTPUT"
 
@@ -85,3 +75,4 @@ jobs:
             --title "FOXPIPO v${{ steps.v.outputs.ver }} (ZIP import)" \
             --body "Imported from ${{ steps.z.outputs.zip }}. tools/check.py passed. Review, then Merge." \
             || echo "::warning::PR was not created automatically; open it from branch $BRANCH."
+            
