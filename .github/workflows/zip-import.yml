@@ -1,1 +1,87 @@
+# FOXPIPO — import a release ZIP into the repository (safe: opens a Pull Request, never pushes to main)
+#
+# How to use (two ways):
+#  A) Upload the ZIP (e.g. FoxPipo_v0.17.1_Final.zip) into the folder  incoming/  on GitHub
+#     (Add file -> Upload files, commit to main). The workflow starts by itself.
+#  B) Actions tab -> "Import ZIP release" -> Run workflow -> type the ZIP path.
+#
+# What it does: unzips, checks the project (tools/check.py), replaces the project files on a NEW branch
+# (import/<version>-<run>), removes the ZIP from incoming/, and opens a Pull Request.
+# You review the PR and press Merge yourself. .git and .github are never touched.
+#
+# One-time setting for the automatic PR:  Settings -> Actions -> General -> Workflow permissions ->
+# "Read and write permissions" + tick "Allow GitHub Actions to create and approve pull requests".
+# (If it is off, the branch is still pushed and you can open the PR by hand.)
+name: Import ZIP release
 
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "ZIP path inside the repo"
+        required: true
+        default: "incoming/FoxPipo_v0.17.1_Final.zip"
+  push:
+    branches: [main]
+    paths: ["incoming/*.zip"]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: zip-import
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the ZIP
+        id: z
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.zip_path }}" ]; then Z="${{ github.event.inputs.zip_path }}"
+          else Z="$(ls -t incoming/*.zip | head -n1)"; fi
+          [ -f "$Z" ] || { echo "::error::ZIP not found: $Z"; exit 1; }
+          echo "zip=$Z" >> "$GITHUB_OUTPUT"
+
+      - name: Unzip and validate
+        id: v
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/imp && mkdir /tmp/imp
+          unzip -q "${{ steps.z.outputs.zip }}" -d /tmp/imp
+          # a single top folder (FoxPipo_vX/) is stripped; otherwise the root is used
+          N=$(find /tmp/imp -mindepth 1 -maxdepth 1 | wc -l)
+          if [ "$N" -eq 1 ] && [ -d "$(find /tmp/imp -mindepth 1 -maxdepth 1)" ]; then SRC="$(find /tmp/imp -mindepth 1 -maxdepth 1)"; else SRC=/tmp/imp; fi
+          [ -f "$SRC/index.html" ] && [ -f "$SRC/config/app.config.js" ] || { echo "::error::Not a FOXPIPO project (index.html / config/app.config.js missing)"; exit 1; }
+          (cd "$SRC" && python3 tools/check.py)
+          VER=$(grep -oP "FP\.version='\K[^']+" "$SRC/config/app.config.js")
+          echo "src=$SRC" >> "$GITHUB_OUTPUT"; echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Replace project files on a new branch
+        run: |
+          set -euo pipefail
+          git config user.name "foxpipo-bot"; git config user.email "foxpipo-bot@users.noreply.github.com"
+          B="import/${{ steps.v.outputs.ver }}-${{ github.run_number }}"
+          git checkout -b "$B"
+          rsync -a --delete --exclude='.git/' --exclude='.github/' --exclude='incoming/' "${{ steps.v.outputs.src }}/" ./
+          git rm -q --ignore-unmatch "${{ steps.z.outputs.zip }}" || true
+          git add -A
+          git diff --cached --quiet && { echo "No changes"; exit 0; }
+          git commit -m "Import FOXPIPO v${{ steps.v.outputs.ver }} from ZIP"
+          git push -u origin "$B"
+          echo "BRANCH=$B" >> "$GITHUB_ENV"
+
+      - name: Open Pull Request
+        if: env.BRANCH != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr create --base main --head "$BRANCH" \
+            --title "FOXPIPO v${{ steps.v.outputs.ver }} (ZIP import)" \
+            --body "Imported from ${{ steps.z.outputs.zip }}. tools/check.py passed. Review, then Merge." \
+            || echo "::warning::PR was not created automatically; open it from branch $BRANCH."
