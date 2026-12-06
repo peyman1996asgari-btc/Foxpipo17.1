@@ -1,20 +1,13 @@
-# FOXPIPO — upload a release ZIP and publish it directly to main
-#
-# USE: put the ZIP (e.g. FoxPipo_v0.17.2_Final.zip) in the folder  incoming/  of the repo
-#      (Add file -> Upload files -> Commit changes to main).  Or: Actions -> "Import ZIP release" -> Run workflow.
-#
-# WHAT IT DOES (on main, no Pull Request):
-#   1. finds the newest ZIP in incoming/ and unzips it
-#   2. checks it is a FOXPIPO project and runs tools/check.py (stops here if the check fails — nothing is changed)
-#   3. saves the current state as a tag  backup/before-v<version>-<run>   (your rollback point)
-#   4. replaces the project files, deletes the ZIP from incoming/, commits and pushes to main
-# .git and .github are never touched.
-#
-# ONE-TIME SETTING:  Settings -> Actions -> General -> Workflow permissions -> "Read and write permissions" -> Save.
-# (If main is a protected branch, this workflow cannot push to it.)
+# FOXPIPO — Import any ZIP release and publish directly to main
+
 name: Import ZIP release
 
-on: { workflow_dispatch: {}, push: { branches: [main], paths: ["incoming/*.zip"] } }
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'incoming/**'
 
 permissions:
   contents: write
@@ -26,50 +19,115 @@ concurrency:
 jobs:
   import:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Find the ZIP
+      - name: Find ZIP anywhere in incoming
         id: z
+        shell: bash
         run: |
           set -euo pipefail
-          Z="$(ls -t incoming/*.zip 2>/dev/null | head -n1 || true)"
-          [ -n "$Z" ] && [ -f "$Z" ] || { echo "::error::No ZIP found in incoming/"; exit 1; }
+
+          mkdir -p incoming
+
+          Z="$(find incoming -type f -iname '*.zip' -printf '%T@ %p\n' \
+            | sort -nr | head -n1 | cut -d' ' -f2-)"
+
+          if [ -z "$Z" ] || [ ! -f "$Z" ]; then
+            echo "::error::No ZIP file found anywhere inside incoming/"
+            exit 1
+          fi
+
+          echo "Found ZIP: $Z"
           echo "zip=$Z" >> "$GITHUB_OUTPUT"
 
-      - name: Unzip and validate
+      - name: Extract and locate FOXPIPO project
         id: v
+        shell: bash
         run: |
           set -euo pipefail
-          rm -rf /tmp/imp && mkdir /tmp/imp
-          unzip -q "${{ steps.z.outputs.zip }}" -d /tmp/imp
-          N=$(find /tmp/imp -mindepth 1 -maxdepth 1 | wc -l)
-          if [ "$N" -eq 1 ] && [ -d "$(find /tmp/imp -mindepth 1 -maxdepth 1)" ]; then SRC="$(find /tmp/imp -mindepth 1 -maxdepth 1)"; else SRC=/tmp/imp; fi
-          [ -f "$SRC/index.html" ] && [ -f "$SRC/config/app.config.js" ] || { echo "::error::Not a FOXPIPO project (index.html / config/app.config.js missing)"; exit 1; }
-          (cd "$SRC" && python3 tools/check.py)
-          VER=$(grep -oP "FP\.version='\K[^']+" "$SRC/config/app.config.js")
-          rm -rf "$SRC/.git" "$SRC/.github"
-          echo "src=$SRC" >> "$GITHUB_OUTPUT"; echo "ver=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Backup tag (rollback point)
+          rm -rf /tmp/imp
+          mkdir -p /tmp/imp
+
+          unzip -q "${{ steps.z.outputs.zip }}" -d /tmp/imp
+
+          echo "Searching extracted folders..."
+
+          SRC="$(find /tmp/imp -type f \
+            -path '*/config/app.config.js' \
+            -print -quit | xargs -r dirname | xargs -r dirname)"
+
+          if [ -z "$SRC" ] || [ ! -f "$SRC/index.html" ]; then
+            echo "::error::FOXPIPO project not found. Required files: index.html and config/app.config.js"
+            exit 1
+          fi
+
+          echo "Project found at: $SRC"
+
+          if [ ! -f "$SRC/tools/check.py" ]; then
+            echo "::error::tools/check.py is missing"
+            exit 1
+          fi
+
+          (cd "$SRC" && python3 tools/check.py)
+
+          VER="$(grep -oP "FP\.version='\K[^']+" "$SRC/config/app.config.js" | head -n1)"
+
+          if [ -z "$VER" ]; then
+            echo "::error::Could not detect FOXPIPO version"
+            exit 1
+          fi
+
+          rm -rf "$SRC/.git" "$SRC/.github"
+
+          echo "src=$SRC" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Create backup tag
         run: |
           set -euo pipefail
-          git config user.name "foxpipo-bot"; git config user.email "foxpipo-bot@users.noreply.github.com"
+
+          git config user.name "foxpipo-bot"
+          git config user.email "foxpipo-bot@users.noreply.github.com"
+
           T="backup/before-v${{ steps.v.outputs.ver }}-${{ github.run_number }}"
+
           git tag "$T"
           git push origin "$T"
 
-      - name: Replace files and push to main
+      - name: Replace project files and publish
+        shell: bash
         run: |
           set -euo pipefail
-          # remove old tracked files (keep .github and incoming), then copy the new project in
-          git ls-files -z | grep -zv '^\.github/' | grep -zv '^incoming/' | xargs -0 -r git rm -q -f
+
+          git config user.name "foxpipo-bot"
+          git config user.email "foxpipo-bot@users.noreply.github.com"
+
+          # Remove old tracked project files.
+          git ls-files -z \
+            | grep -zv '^\.github/' \
+            | grep -zv '^incoming/' \
+            | xargs -0 -r git rm -q -f
+
+          # Copy the new project.
           cp -a "${{ steps.v.outputs.src }}/." ./
+
+          # Remove imported ZIP.
           git rm -q -f --ignore-unmatch "${{ steps.z.outputs.zip }}"
           rm -f "${{ steps.z.outputs.zip }}"
+
           git add -A
-          if git diff --cached --quiet; then echo "No changes to commit"; exit 0; fi
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+
           git commit -m "Import FOXPIPO v${{ steps.v.outputs.ver }} from ZIP"
+
           git push origin HEAD:main
